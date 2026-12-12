@@ -20,7 +20,10 @@ def song_key(title: str) -> str:
         ELSE lower(trim({title})) END"""
 
 
-def songs() -> str:
+def songs(unplayed: bool = False) -> str:
+    # unplayed: recordings no ListenBrainz user has played join at 0 listeners, for a track search
+    # that takes every recording (TRACK_MIN_LISTENERS=0).
+    stats_join = "LEFT JOIN" if unplayed else "JOIN"
     return f"""
         SELECT artist, recording, song_listeners AS listeners, title, durationMs, rg, release_rank FROM (
             SELECT *, row_number() OVER (
@@ -29,12 +32,12 @@ def songs() -> str:
                 SELECT *, first_value(listeners) OVER leaders AS song_listeners, first_value(mix) OVER leaders AS mix_leads
                 FROM (
                     SELECT *, {song_key("title")} AS song FROM (
-                        SELECT r.artist, r.recording, st.listeners, max({PICK}) AS release_rank,
+                        SELECT r.artist, r.recording, coalesce(st.listeners, 0) AS listeners, max({PICK}) AS release_rank,
                                arg_max(r.title, {PICK}) AS title, arg_max(r.durationMs, {PICK}) AS durationMs,
                                arg_max(r.rg, {PICK}) AS rg, arg_max({PLAIN}, {PICK}) AS plain, arg_max({MIX}, {PICK}) AS mix
                         FROM recordings r
                         JOIN summaries s ON s.rg = r.rg
-                        JOIN recording_stats st ON st.recording = r.recording
+                        {stats_join} recording_stats st ON st.recording = r.recording
                         WHERE NOT s.bootlegOnly AND r.artist IS NOT NULL AND length(trim(coalesce(r.title, ''))) > 0
                         GROUP BY r.artist, r.recording, st.listeners
                     )

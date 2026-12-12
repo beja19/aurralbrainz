@@ -145,6 +145,20 @@ class SongsTest(unittest.TestCase):
                     self.assertEqual(found, [("first", "mix", 900), ("second", "ep", 800)])
 
 
+class UnplayedTest(unittest.TestCase):
+    def test_a_floor_of_zero_takes_songs_nobody_played(self):
+        rows = [("played", "Rather Be", 900, "album"), ("unplayed", "The Shape of Punk to Come", None, "album")]
+        names = {value: name for name, value in recording_ids(rows).items()}
+        with build.connect() as con:
+            fill(con, rows)
+            build.track_pieces(con)
+            (tracks,) = con.execute("SELECT tracks FROM piece_tracks").fetchone()
+        self.assertEqual([names[track["recordingId"]] for track in json.loads(tracks)], ["played"])
+        for floor, expected in ((1, [("played", 900)]), (0, [("played", 900), ("unplayed", 0)])):
+            with self.subTest(floor=floor), mock.patch.object(search_index, "TRACK_MIN_LISTENERS", floor):
+                self.assertEqual([(names[recording], listeners) for recording, listeners in indexed("id, listeners")], expected)
+
+
 class IdsTest(unittest.TestCase):
     def test_search_and_isrc_agree_when_releases_credit_different_artists(self):
         rows = [

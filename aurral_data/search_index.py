@@ -452,7 +452,7 @@ def stage_songs(con: duckdb.DuckDBPyConnection) -> None:
     # can overrun DuckDB's memory limit, so the selection is a table of its own first.
     con.execute(f"""
         CREATE OR REPLACE TABLE {SCRATCH}.songs AS
-        SELECT * FROM ({songs()}) WHERE listeners >= {TRACK_MIN_LISTENERS}
+        SELECT * FROM ({songs(TRACK_MIN_LISTENERS <= 0)}) WHERE listeners >= {TRACK_MIN_LISTENERS}
     """)
 
 
