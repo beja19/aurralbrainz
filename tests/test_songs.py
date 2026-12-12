@@ -108,27 +108,27 @@ def fill(con: duckdb.DuckDBPyConnection, rows: list[tuple]) -> None:
             con.execute("INSERT INTO recording_stats VALUES (?, ?)", [known[name], listeners])
 
 
-class SongsTest(unittest.TestCase):
-    def setUp(self):
-        self.con = build.connect()
-        self.addCleanup(self.con.close)
-
-    def picks(self, rows: list[tuple]) -> dict[str, list[tuple]]:
-        fill(self.con, rows)
-        names = {value: name for name, value in recording_ids(rows).items()}
-        build.track_pieces(self.con)
-        (tracks,) = self.con.execute("SELECT tracks FROM piece_tracks").fetchone()
-        path = Path(SCRATCH.name) / "tracks.sqlite"
-        search_index.build_tracks_db(self.con, path, search_index.TRACK_MIN_LISTENERS)
-        index = sqlite3.connect(path)
-        indexed = index.execute("SELECT id, album_id, listeners FROM tracks ORDER BY rowid").fetchall()
+def indexed(columns: str) -> list[tuple]:
+    folder = Path(SCRATCH.name)
+    search_sync.seed("tracks", folder)
+    index = sqlite3.connect(folder / "tracks.sqlite")
+    try:
+        return index.execute(f"SELECT {columns} FROM tracks ORDER BY rowid").fetchall()
+    finally:
         index.close()
-        synced = [(row[0], row[5], row[10]) for row in search_sync.iter_duckdb_rows(self.con, "tracks")]
+
+
+class SongsTest(unittest.TestCase):
+    def picks(self, rows: list[tuple]) -> dict[str, list[tuple]]:
+        with build.connect() as con:
+            fill(con, rows)
+            build.track_pieces(con)
+            (tracks,) = con.execute("SELECT tracks FROM piece_tracks").fetchone()
+        names = {value: name for name, value in recording_ids(rows).items()}
         artist_file = [(track["recordingId"], track["albumId"], track["listeners"]) for track in json.loads(tracks)]
         return {
             source: [(names[recording], ALBUM_NAMES[album], listeners) for recording, album, listeners in found]
-            for source, found in (("artist file", artist_file), ("search index", indexed),
-                                  ("search sync", sorted(synced, key=lambda row: -row[2])))
+            for source, found in (("artist file", artist_file), ("search index", indexed("id, album_id, listeners")))
         }
 
     def test_picks(self):
@@ -163,17 +163,18 @@ class IdsTest(unittest.TestCase):
         (folder / "isrcs.csv").write_text("".join(f"isrc:{name},{recording}\n" for name, recording in known.items()))
         for source in ("deezer_albums", "deezer_artists"):
             (folder / f"{source}.csv").write_text(f"none,{UUID(int=0)}\n")
-        with mock.patch.object(build, "work", folder), mock.patch.object(ids, "work", folder):
+        with mock.patch.object(build, "work", folder), mock.patch.object(ids, "work", folder), mock.patch.object(search_sync, "work", folder):
             con = build.connect()
             fill(con, rows)
             con.execute("INSERT INTO core (id, name) VALUES (?, 'Other artist')", [other])
             con.execute("UPDATE recordings SET artist = ? WHERE rg = ?", [other, ALBUM_IDS["ep"]])
+            con.close()
             for order in ("ASC", "DESC"):
-                con.execute(f"CREATE OR REPLACE TABLE recordings AS SELECT * FROM recordings ORDER BY rg {order}")
-                found = {row[0]: (row[3], row[5]) for row in search_sync.iter_duckdb_rows(con, "tracks")}
+                with build.connect() as con:
+                    con.execute(f"CREATE OR REPLACE TABLE recordings AS SELECT * FROM recordings ORDER BY rg {order}")
+                found = {recording: (artist, album) for recording, artist, album in indexed("id, artist_id, album_id")}
                 with self.subTest(order=order):
                     self.assertEqual(found, expected)
-            con.close()
             con = ids.connect()
             self.addCleanup(con.close)
             ids.collect(con, folder)

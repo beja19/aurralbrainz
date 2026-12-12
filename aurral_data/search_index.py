@@ -2,9 +2,10 @@ import json
 import os
 import re
 import sqlite3
-import sys
 import time
 import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
@@ -73,7 +74,7 @@ def search_folded(
 
 def table_exists(con: duckdb.DuckDBPyConnection, name: str) -> bool:
     row = con.execute(
-        "SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?",
+        "SELECT 1 FROM information_schema.tables WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?",
         [name],
     ).fetchone()
     return row is not None
@@ -132,15 +133,6 @@ def folded_tokens(*texts: str) -> str:
                     seen.add(dollar_s)
                     extras.append(dollar_s)
     return " ".join(extras)
-
-
-def connect_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(str(work / "build.duckdb"), read_only=True)
-    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '6GB')}'")
-    con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
-    con.execute(f"SET temp_directory='{work / 'tmp'}'")
-    con.execute("SET preserve_insertion_order=false")
-    return con
 
 
 def init_sqlite(path: Path, schema_sql: str) -> sqlite3.Connection:
@@ -342,10 +334,11 @@ END;
 """
 
 
-def build_artists_db(con: duckdb.DuckDBPyConnection, out_path: Path) -> int:
-    log("search/artists: querying build.duckdb")
-    db = init_sqlite(out_path, ARTISTS_SCHEMA)
-    cursor = con.execute("""
+SCRATCH = "scratch.main"
+
+
+def artists_query(con: duckdb.DuckDBPyConnection) -> str:
+    return """
         WITH dedup_core AS (
             SELECT DISTINCT ON (id) id, name, image, genres, doc FROM core
         ),
@@ -365,46 +358,28 @@ def build_artists_db(con: duckdb.DuckDBPyConnection, out_path: Path) -> int:
         FROM dedup_core c
         LEFT JOIN dedup_stats s ON s.artist = c.id
         WHERE length(trim(coalesce(c.name, ''))) > 0
-        ORDER BY listeners DESC, c.id ASC
-    """)
-    rowid = 0
-    while rows := cursor.fetchmany(25_000):
-        batch = []
-        for mbid, name, sort_name, kind, disambig, genres, aliases_json, image, listeners in rows:
-            rowid += 1
-            raw_aliases = json.loads(aliases_json) if aliases_json else []
-            name_lower = name.lower()
-            aliases = [a for a in raw_aliases if a and a.lower() != name_lower][:MAX_ALIASES]
-            genre_list = [g for g in (genres or []) if g][:MAX_GENRES]
-            batch.append((
-                rowid,
-                mbid,
-                name,
-                fold_key(name),
-                sort_name or name,
-                kind,
-                disambig,
-                json.dumps(genre_list, separators=(",", ":"), ensure_ascii=False),
-                json.dumps(aliases, separators=(",", ":"), ensure_ascii=False),
-                folded_tokens(name, *aliases),
-                image,
-                int(listeners or 0),
-            ))
-        db.executemany(
-            "INSERT INTO artists VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            batch,
-        )
-        db.commit()
-        if rowid % 500_000 == 0:
-            log(f"search/artists: inserted {rowid}")
-    log(f"search/artists: building indexes & FTS5 ({rowid} rows)")
-    db.executescript(ARTISTS_INDEXES)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
-    db.commit()
-    db.close()
-    log(f"search/artists: done ({out_path.stat().st_size / 1_048_576:.1f} MiB)")
-    return rowid
+    """
+
+
+def artist_row(source: tuple) -> tuple:
+    mbid, name, sort_name, kind, disambig, genres, aliases_json, image, listeners = source
+    raw_aliases = json.loads(aliases_json) if aliases_json else []
+    name_lower = name.lower()
+    aliases = [a for a in raw_aliases if a and a.lower() != name_lower][:MAX_ALIASES]
+    genre_list = [g for g in (genres or []) if g][:MAX_GENRES]
+    return (
+        mbid,
+        name,
+        fold_key(name),
+        sort_name or name,
+        kind,
+        disambig,
+        json.dumps(genre_list, separators=(",", ":"), ensure_ascii=False),
+        json.dumps(aliases, separators=(",", ":"), ensure_ascii=False),
+        folded_tokens(name, *aliases),
+        image,
+        int(listeners or 0),
+    )
 
 
 def albums_query(con: duckdb.DuckDBPyConnection) -> str:
@@ -442,51 +417,37 @@ def albums_query(con: duckdb.DuckDBPyConnection) -> str:
     """
 
 
-def build_albums_db(con: duckdb.DuckDBPyConnection, out_path: Path) -> int:
-    log("search/albums: querying build.duckdb")
-    db = init_sqlite(out_path, ALBUMS_SCHEMA)
-    cursor = con.execute(albums_query(con) + " ORDER BY listeners DESC, s.rg ASC")
-    rowid = 0
-    while rows := cursor.fetchmany(25_000):
-        batch = []
-        for rg, title, artist_id, artist_name, kind, sec_types, rel_date, cover, listeners, artist_aliases, title_aliases in rows:
-            rowid += 1
-            batch.append((
-                rowid,
-                rg,
-                title,
-                fold_key(title),
-                artist_id,
-                artist_name,
-                kind,
-                json.dumps(sec_types or [], separators=(",", ":"), ensure_ascii=False),
-                rel_date,
-                cover,
-                search_folded(
-                    (title, artist_name),
-                    ((title, parse_json_aliases(title_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
-                ),
-                int(listeners or 0),
-            ))
-        db.executemany(
-            "INSERT INTO albums VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            batch,
-        )
-        db.commit()
-        if rowid % 500_000 == 0:
-            log(f"search/albums: inserted {rowid}")
-    log(f"search/albums: building indexes & FTS5 ({rowid} rows)")
-    db.executescript(ALBUMS_INDEXES)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
-    db.commit()
-    db.close()
-    log(f"search/albums: done ({out_path.stat().st_size / 1_048_576:.1f} MiB)")
-    return rowid
+def album_row(source: tuple) -> tuple:
+    rg, title, artist_id, artist_name, kind, sec_types, rel_date, cover, listeners, artist_aliases, title_aliases = source
+    return (
+        rg,
+        title,
+        fold_key(title),
+        artist_id,
+        artist_name,
+        kind,
+        json.dumps(sec_types or [], separators=(",", ":"), ensure_ascii=False),
+        rel_date,
+        cover,
+        search_folded(
+            (title, artist_name),
+            ((title, parse_json_aliases(title_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
+        ),
+        int(listeners or 0),
+    )
 
 
-def tracks_query(min_listeners: int, con: duckdb.DuckDBPyConnection | None = None) -> str:
-    has_ra = con is not None and table_exists(con, "recording_aliases")
+def stage_songs(con: duckdb.DuckDBPyConnection) -> None:
+    # The song selection and the pick per recording each sort the whole catalogue. As one statement they
+    # can overrun DuckDB's memory limit, so the selection is a table of its own first.
+    con.execute(f"""
+        CREATE OR REPLACE TABLE {SCRATCH}.songs AS
+        SELECT * FROM ({songs()}) WHERE listeners >= {TRACK_MIN_LISTENERS}
+    """)
+
+
+def tracks_query(con: duckdb.DuckDBPyConnection) -> str:
+    has_ra = table_exists(con, "recording_aliases")
     ra_select = "ra.aliases" if has_ra else "CAST(NULL AS VARCHAR[])"
     ra_join = (
         "LEFT JOIN (SELECT DISTINCT ON (recording) recording, aliases FROM recording_aliases) ra ON ra.recording = t.recording"
@@ -509,58 +470,34 @@ def tracks_query(min_listeners: int, con: duckdb.DuckDBPyConnection | None = Non
             t.listeners,
             c.aliases,
             {ra_select}
-        FROM ({songs()}) t
+        FROM {SCRATCH}.songs t
         JOIN summaries s ON s.rg = t.rg
         LEFT JOIN dedup_core c ON c.id = t.artist
         {ra_join}
-        WHERE t.listeners >= {min_listeners}
         QUALIFY row_number() OVER (
             PARTITION BY t.recording ORDER BY t.listeners DESC, t.release_rank DESC, t.artist
         ) = 1
     """
 
 
-def build_tracks_db(con: duckdb.DuckDBPyConnection, out_path: Path, min_listeners: int) -> int:
-    log(f"search/tracks: querying build.duckdb (min_listeners={min_listeners})")
-    db = init_sqlite(out_path, TRACKS_SCHEMA)
-    cursor = con.execute(tracks_query(min_listeners, con) + " ORDER BY t.listeners DESC, t.recording ASC")
-    rowid = 0
-    while rows := cursor.fetchmany(25_000):
-        batch = []
-        for rec_id, title, artist_id, artist_name, album_id, album_title, cover, duration_ms, listeners, artist_aliases, rec_aliases in rows:
-            rowid += 1
-            batch.append((
-                rowid,
-                rec_id,
-                title,
-                fold_key(title),
-                artist_id,
-                artist_name,
-                album_id,
-                album_title,
-                cover,
-                int(duration_ms) if duration_ms is not None else None,
-                search_folded(
-                    (title, artist_name),
-                    ((title, parse_json_aliases(rec_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
-                ),
-                int(listeners or 0),
-            ))
-        db.executemany(
-            "INSERT INTO tracks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            batch,
-        )
-        db.commit()
-        if rowid % 500_000 == 0:
-            log(f"search/tracks: inserted {rowid}")
-    log(f"search/tracks: building indexes & FTS5 ({rowid} rows)")
-    db.executescript(TRACKS_INDEXES)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
-    db.commit()
-    db.close()
-    log(f"search/tracks: done ({out_path.stat().st_size / 1_048_576:.1f} MiB)")
-    return rowid
+def track_row(source: tuple) -> tuple:
+    rec_id, title, artist_id, artist_name, album_id, album_title, cover, duration_ms, listeners, artist_aliases, rec_aliases = source
+    return (
+        rec_id,
+        title,
+        fold_key(title),
+        artist_id,
+        artist_name,
+        album_id,
+        album_title,
+        cover,
+        int(duration_ms) if duration_ms is not None else None,
+        search_folded(
+            (title, artist_name),
+            ((title, parse_json_aliases(rec_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
+        ),
+        int(listeners or 0),
+    )
 
 
 def label_releases_query(filter_clause: str = "") -> str:
@@ -595,7 +532,7 @@ def label_releases(con, filter_clause: str = ""):
         yield from rows
 
 
-def labels_query() -> str:
+def labels_query(con: duckdb.DuckDBPyConnection) -> str:
     return f"""
         WITH label_stats AS (
             SELECT label_id::UUID AS label,
@@ -616,67 +553,75 @@ def labels_query() -> str:
             coalesce(ls.release_count, 0) AS release_count,
             coalesce(ls.listeners, 0),
             coalesce(ls.releases_digest, '') AS releases_digest,
-            coalesce(l.oldIds, [])
+            list_sort(coalesce(l.oldIds, []))
         FROM labels l
         LEFT JOIN label_stats ls ON ls.label = l.id
     """
 
 
-def label_rows(con, order: str = ""):
-    cursor = con.execute(labels_query() + order)
-    while rows := cursor.fetchmany(25_000):
-        for lid, name, ltype, country, disambig, aliases_raw, links_raw, release_count, listeners, digest, old_ids in rows:
-            aliases = [a for a in aliases_raw if isinstance(a, str) and a.strip()][:MAX_ALIASES]
-            yield (
-                lid, name, fold_key(name), ltype, country, disambig,
-                json.dumps(aliases, separators=(",", ":"), ensure_ascii=False), links_raw,
-                search_folded((name,), ((name, aliases),)), release_count, listeners,
-                digest, sorted(old.strip() for old in old_ids if old and old.strip() and old != lid),
-            )
+def label_row(source: tuple) -> tuple:
+    # The label's old IDs follow its search row: they are its redirects, not a column.
+    lid, name, ltype, country, disambig, aliases_raw, links_raw, release_count, listeners, _, old_ids = source
+    aliases = [a for a in aliases_raw if isinstance(a, str) and a.strip()][:MAX_ALIASES]
+    return (
+        lid, name, fold_key(name), ltype, country, disambig,
+        json.dumps(aliases, separators=(",", ":"), ensure_ascii=False), links_raw,
+        search_folded((name,), ((name, aliases),)), release_count, listeners,
+        sorted(old.strip() for old in old_ids if old and old.strip() and old != lid),
+    )
 
 
-def build_labels_db(con: duckdb.DuckDBPyConnection, out_path: Path) -> int:
-    if not table_exists(con, "labels"):
-        log("search/labels: labels table not present in build.duckdb, skipping")
-        return 0
-    log("search/labels: querying build.duckdb")
-    db = init_sqlite(out_path, LABELS_SCHEMA)
-    redirects = []
-    order = " ORDER BY coalesce(ls.listeners, 0) DESC, coalesce(ls.release_count, 0) DESC, l.id ASC"
-    rowid = 0
-    for rowid, row in enumerate(label_rows(con, order), 1):
-        db.execute("INSERT INTO labels VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (rowid, *row[:-2]))
-        redirects.extend((old, row[0]) for old in row[-1])
-    db.executemany("INSERT OR REPLACE INTO label_redirects VALUES (?, ?)", redirects)
-    rel_count = db.executemany(
-        "INSERT OR REPLACE INTO label_releases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", label_releases(con)
-    ).rowcount
-    db.commit()
-
-    log(f"search/labels: building indexes & FTS5 ({rowid} labels, {rel_count} releases)")
-    db.executescript(LABELS_INDEXES)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
-    db.commit()
-    db.close()
-    log(f"search/labels: done ({out_path.stat().st_size / 1_048_576:.1f} MiB)")
-    return rowid
+@dataclass(frozen=True)
+class Kind:
+    fields: tuple[str, ...]  # the search table's columns after rowid
+    columns: tuple[str, ...]  # the query's columns, id first
+    query: Callable[[duckdb.DuckDBPyConnection], str]
+    row: Callable[[tuple], tuple]  # a query row as its search row
+    order: str  # the seed's row order: the server ranks matches by rowid
+    schema: str
+    indexes: str
+    stage: Callable[[duckdb.DuckDBPyConnection], None] | None = None  # tables the query reads from SCRATCH
 
 
-def main() -> None:
-    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else (work / "search-db")
-    target = sys.argv[2] if len(sys.argv) > 2 else "all"
-    con = connect_duckdb()
-    if target in ("all", "artists"):
-        build_artists_db(con, out_dir / "artists.sqlite")
-    if target in ("all", "albums"):
-        build_albums_db(con, out_dir / "albums.sqlite")
-    if target in ("all", "tracks"):
-        build_tracks_db(con, out_dir / "tracks.sqlite", TRACK_MIN_LISTENERS)
-    if target in ("all", "labels"):
-        build_labels_db(con, out_dir / "labels.sqlite")
-    con.close()
-
-
-if __name__ == "__main__":
-    main()
+KINDS = {
+    "artists": Kind(
+        fields=("id", "name", "name_key", "sort_name", "type", "disambiguation", "genres", "aliases", "folded", "image", "listeners"),
+        columns=("id", "name", "sort_name", "type", "disambiguation", "genres", "aliases", "image", "listeners"),
+        query=artists_query,
+        row=artist_row,
+        order="source.listeners DESC, id ASC",
+        schema=ARTISTS_SCHEMA,
+        indexes=ARTISTS_INDEXES,
+    ),
+    "albums": Kind(
+        fields=("id", "title", "title_key", "artist_id", "artist_name", "type", "secondary_types", "release_date", "cover", "folded", "listeners"),
+        columns=("id", "title", "artist_id", "artist_name", "type", "secondary_types", "release_date", "cover", "listeners",
+                 "artist_aliases", "title_aliases"),
+        query=albums_query,
+        row=album_row,
+        order="source.listeners DESC, id ASC",
+        schema=ALBUMS_SCHEMA,
+        indexes=ALBUMS_INDEXES,
+    ),
+    "tracks": Kind(
+        fields=("id", "title", "title_key", "artist_id", "artist_name", "album_id", "album_title", "cover", "duration_ms", "folded", "listeners"),
+        columns=("id", "title", "artist_id", "artist_name", "album_id", "album_title", "cover", "duration_ms", "listeners",
+                 "artist_aliases", "title_aliases"),
+        query=tracks_query,
+        row=track_row,
+        order="source.listeners DESC, id ASC",
+        schema=TRACKS_SCHEMA,
+        indexes=TRACKS_INDEXES,
+        stage=stage_songs,
+    ),
+    "labels": Kind(
+        fields=("id", "name", "name_key", "type", "country", "disambiguation", "aliases", "links", "folded", "release_count", "listeners"),
+        columns=("id", "name", "type", "country", "disambiguation", "aliases", "links", "release_count", "listeners",
+                 "releases_digest", "old_ids"),
+        query=labels_query,
+        row=label_row,
+        order="source.listeners DESC, source.release_count DESC, id ASC",
+        schema=LABELS_SCHEMA,
+        indexes=LABELS_INDEXES,
+    ),
+}

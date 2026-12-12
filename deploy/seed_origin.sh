@@ -29,15 +29,8 @@ db.commit()
 db.close()
 " "$OUT_DIR/docs.sqlite"
 
-"$PY" "$REPO/aurral_data/search_index.py" "$OUT_DIR" all
+"$PY" "$REPO/aurral_data/search_sync.py" seed "$OUT_DIR"
 "$PY" "$REPO/aurral_data/ids.py" seed-sqlite "$OUT_DIR/tracks.sqlite"
-
-for kind in artists albums tracks; do
-  "$PY" "$REPO/aurral_data/search_sync.py" record-state "$kind" "$OUT_DIR/$kind.sqlite"
-done
-if [ -f "$OUT_DIR/labels.sqlite" ]; then
-  "$PY" "$REPO/aurral_data/search_sync.py" record-state labels "$OUT_DIR/labels.sqlite"
-fi
 
 ls -lh "$OUT_DIR"
 echo "Origin seed complete in $OUT_DIR"

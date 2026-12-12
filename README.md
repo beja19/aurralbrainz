@@ -38,7 +38,7 @@ Merged MBIDs resolve via alias/redirect tables so old IDs keep working. Non-Lati
 3. **ListenBrainz.** `listenbrainz/reduce_artists.py` and `reduce_tracks.py` reduce one full dump, then each daily incremental, to per-user artist, recording, and release counts.
 4. **Similar artists.** `similarity/mb_features.sql` exports MusicBrainz relationships, `top_users.py` keeps each user's top 1,000 artists, and `similarity/build.py` scores candidates with the LightGBM model in `similarity/model` and writes `similar.parquet`.
 5. **Build & publish.** `aurral_data/build.py` maintains a DuckDB store (`build.duckdb`), ingests exports, enriches artist photos/covers (`wikidata_images.py`, `catalog_artwork.py`), and streams changed documents as gzipped SQLite deltas to the origin (`origin/apply.ts`).
-6. **Search, labels, and IDs.** `search_index.py` builds the initial SQLite indexes (`artists.sqlite`, `albums.sqlite`, `tracks.sqlite`, `labels.sqlite`), `search_sync.py` pushes daily incremental deltas to the origin, and `ids.py` syncs the ISRC/Deezer lookup table inside `tracks.sqlite`.
+6. **Search, labels, and IDs.** `search_sync.py seed` builds the initial SQLite indexes (`artists.sqlite`, `albums.sqlite`, `tracks.sqlite`, `labels.sqlite`) from the queries in `search_index.py` and records a digest of every row, `search_sync.py sync` compares the day's digests with those in DuckDB and pushes only the changed rows to the origin, and `ids.py` syncs the ISRC/Deezer lookup table inside `tracks.sqlite`.
 
 `deploy/daily.sh` runs at 05:00 UTC via `aurral-data-daily.timer` (after MusicBrainz replication). `deploy/update.sh` fast-forwards the checkout to `origin/main` first, then `daily.sh` reduces new ListenBrainz incrementals, exports what changed since the last replication watermark, rebuilds, pushes deltas to the origin, backs up state files, and updates `_meta/status.json`. The first run each month refreshes popularity, and the first run each quarter also rebuilds similar artists (`deploy/monthly.sh`).
 
@@ -53,7 +53,7 @@ The build scripts expect these locations (override via environment variables):
 | `REPO` | `/opt/aurral-data` | This checkout |
 | `PY` | `/opt/aurral-data-venv/bin/python` | Python 3.11+ with the dependencies in `pyproject.toml` |
 | `DATA_DIR` | `/srv/aurral-data` | Exports, ListenBrainz counts, credentials, state backups |
-| `WORK` | `/var/lib/aurral-data` | DuckDB store (`build.duckdb`) and publish state (`published.db`, `search-state.db`, `ids.duckdb`, `zdict.bin`). Keep on an SSD |
+| `WORK` | `/var/lib/aurral-data` | DuckDB store (`build.duckdb`) and publish state (`published.db`, `search-state.duckdb`, `ids.duckdb`, `zdict.bin`). Keep on an SSD |
 | `LAB` | `/srv/similarity-lab` | Similar-artist inputs |
 | `MUSICBRAINZ_DSN` | `postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db` | The MusicBrainz mirror |
 
@@ -132,7 +132,7 @@ In Aurral, open Settings, search for **Metadata**, and enter your hostname in **
 
 - **Bulk guards.** The daily job allows 250,000 artist documents and aliases because a portrait can appear in many similar-artist lists. Other document stages allow 100,000 each. Set `UPLOAD_LIMIT` to override all document limits or `ARTIST_UPLOAD_LIMIT` to override just the artist stage. Each search index checks `SEARCH_LIMIT` (100,000 entities including deletions). ID sync checks `IDS_LIMIT` (200,000 keys including deletions). The monthly stats refresh raises the document and search defaults to 750,000 and 2,500,000. An oversized stage exits with code 3 before sending its first batch. Earlier stages can already be published.
 - **Preview and retry.** Run `DRY_RUN=1 sh $REPO/deploy/daily.sh` to preview pending changes from the current build store. This skips ingestion, artwork and stats refreshes, publication, backups, status updates and watermark changes. After reviewing the counts, raise the relevant limit for that run or use `ALLOW_BULK=1` to bypass all three guards.
-- **State backups.** `published.db`, `search-state.db`, `ids.duckdb`, and `zdict.bin` in `WORK` track what the origin already has. Each successful run copies them to `$DATA_DIR/state-backup/`.
+- **State backups.** `published.db`, `search-state.duckdb`, `ids.duckdb`, and `zdict.bin` in `WORK` track what the origin already has. Each successful run copies them to `$DATA_DIR/state-backup/`.
 - **Retries.** The systemd unit restarts a failed run up to three times, five minutes apart. A held bulk limit (exit 3) does not restart.
 - **Staleness watchdog.** `deploy/watch.sh` reads `_meta/status.json` and alerts via Gotify when the last good run is more than 30 hours old. Run it on a different host than the build server with `STATUS_URL`, `GOTIFY_URL`, and `GOTIFY_TOKEN` in `/etc/aurral-data-watch.env` and `aurral-data-watch.timer` enabled.
 

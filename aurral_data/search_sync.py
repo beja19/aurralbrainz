@@ -1,236 +1,195 @@
-import hashlib
-import json
 import os
-import sqlite3
 import sys
-from contextlib import closing
+from contextlib import contextmanager
 from pathlib import Path
+
+import duckdb
 
 from build import check_limit
 from origin_sync import push_delta, write_labels_delta, write_search_delta
-from search_index import (
-    MAX_ALIASES,
-    MAX_GENRES,
-    TRACK_MIN_LISTENERS,
-    albums_query,
-    connect_duckdb,
-    fold_key,
-    folded_tokens,
-    label_releases,
-    label_rows,
-    log,
-    parse_json_aliases,
-    search_folded,
-    table_exists,
-    tracks_query,
-)
+from search_index import KINDS, SCRATCH, init_sqlite, label_releases, log, table_exists
 
 root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
 work = Path(os.environ.get("WORK", root / "work"))
-STATE_DB = Path(os.environ.get("SEARCH_STATE_DB", work / "search-state.db"))
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "100000"))
-TABLES = {
-    "artists": ("id", "name", "name_key", "sort_name", "type", "disambiguation", "genres", "aliases", "folded", "image", "listeners"),
-    "albums": ("id", "title", "title_key", "artist_id", "artist_name", "type", "secondary_types", "release_date", "cover", "folded", "listeners"),
-    "tracks": ("id", "title", "title_key", "artist_id", "artist_name", "album_id", "album_title", "cover", "duration_ms", "folded", "listeners"),
-    "labels": ("id", "name", "name_key", "type", "country", "disambiguation", "aliases", "links", "folded", "release_count", "listeners"),
-}
+CHUNK_ROWS = 100_000
+# Part of every digest. The digest is of the query's row, so raise this when search_index.py changes how a
+# query row becomes a search row: every row is then sent again.
+SEARCH_FORMAT = 1
 
 
-def row_hash(values: tuple) -> str:
-    payload = json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode()
-    return hashlib.sha1(payload).hexdigest()
+@contextmanager
+def connect():
+    with duckdb.connect() as con:
+        con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '6GB')}'")
+        con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
+        con.execute(f"SET temp_directory='{work / 'tmp'}'")
+        con.execute("SET preserve_insertion_order=false")
+        # Attached first: a second run stops here, before it can touch the first one's scratch file.
+        con.execute(f"ATTACH '{work / 'search-state.duckdb'}' AS state")
+        scratch = work / "tmp" / "search-scratch.duckdb"
+        leftovers = (scratch, scratch.with_name(scratch.name + ".wal"))
+        try:
+            scratch.parent.mkdir(parents=True, exist_ok=True)
+            for path in leftovers:
+                path.unlink(missing_ok=True)
+            con.execute(f"ATTACH '{scratch}' AS scratch")
+            con.execute(f"ATTACH '{work / 'build.duckdb'}' AS build (READ_ONLY)")
+            for kind in KINDS:
+                con.execute(f"CREATE TABLE IF NOT EXISTS state.main.{kind} (id VARCHAR, digest UHUGEINT)")
+            con.execute("USE build")
+            yield con
+        finally:
+            con.close()
+            for path in leftovers:
+                path.unlink(missing_ok=True)
 
 
-def open_state() -> sqlite3.Connection:
-    STATE_DB.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(STATE_DB), timeout=120)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA busy_timeout=120000")
-    for kind in TABLES:
-        db.execute(
-            f"CREATE TABLE IF NOT EXISTS {kind} (id TEXT PRIMARY KEY, rowid INTEGER NOT NULL, hash TEXT NOT NULL)"
-        )
-    db.commit()
-    return db
+def absent(con: duckdb.DuckDBPyConnection, kind: str) -> bool:
+    if kind == "labels" and not table_exists(con, "labels"):
+        log(f"search/{kind}: labels table not present in build.duckdb, skipping")
+        return True
+    return False
 
 
-def iter_duckdb_rows(con, kind: str):
-    if kind == "artists":
-        cursor = con.execute("""
-            WITH dedup_core AS (
-                SELECT DISTINCT ON (id) id, name, image, genres, doc FROM core
-            ),
-            dedup_stats AS (
-                SELECT artist, max(listeners) AS listeners FROM artist_stats GROUP BY artist
-            )
-            SELECT
-                c.id::VARCHAR,
-                c.name,
-                json_extract_string(c.doc, '$.sortName'),
-                json_extract_string(c.doc, '$.type'),
-                coalesce(json_extract_string(c.doc, '$.disambiguation'), ''),
-                c.genres,
-                json_extract(c.doc, '$.aliases'),
-                c.image,
-                coalesce(s.listeners, 0) AS listeners
-            FROM dedup_core c
-            LEFT JOIN dedup_stats s ON s.artist = c.id
-            WHERE length(trim(coalesce(c.name, ''))) > 0
-        """)
-        while rows := cursor.fetchmany(25_000):
-            for mbid, name, sort_name, kind_val, disambig, genres, aliases_json, image, listeners in rows:
-                raw_aliases = json.loads(aliases_json) if aliases_json else []
-                name_lower = name.lower()
-                aliases = [a for a in raw_aliases if a and a.lower() != name_lower][:MAX_ALIASES]
-                genre_list = [g for g in (genres or []) if g][:MAX_GENRES]
-                yield (
-                    mbid,
-                    name,
-                    fold_key(name),
-                    sort_name or name,
-                    kind_val,
-                    disambig,
-                    json.dumps(genre_list, separators=(",", ":"), ensure_ascii=False),
-                    json.dumps(aliases, separators=(",", ":"), ensure_ascii=False),
-                    folded_tokens(name, *aliases),
-                    image,
-                    int(listeners or 0),
-                )
-    elif kind == "albums":
-        cursor = con.execute(albums_query(con))
-        while rows := cursor.fetchmany(25_000):
-            for rg, title, artist_id, artist_name, kind_val, sec_types, rel_date, cover, listeners, artist_aliases, title_aliases in rows:
-                yield (
-                    rg,
-                    title,
-                    fold_key(title),
-                    artist_id,
-                    artist_name,
-                    kind_val,
-                    json.dumps(sec_types or [], separators=(",", ":"), ensure_ascii=False),
-                    rel_date,
-                    cover,
-                    search_folded(
-                        (title, artist_name),
-                        ((title, parse_json_aliases(title_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
-                    ),
-                    int(listeners or 0),
-                )
-    elif kind == "tracks":
-        cursor = con.execute(tracks_query(TRACK_MIN_LISTENERS, con))
-        while rows := cursor.fetchmany(25_000):
-            for rec_id, title, artist_id, artist_name, album_id, album_title, cover, duration_ms, listeners, artist_aliases, rec_aliases in rows:
-                yield (
-                    rec_id,
-                    title,
-                    fold_key(title),
-                    artist_id,
-                    artist_name,
-                    album_id,
-                    album_title,
-                    cover,
-                    int(duration_ms) if duration_ms is not None else None,
-                    search_folded(
-                        (title, artist_name),
-                        ((title, parse_json_aliases(rec_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
-                    ),
-                    int(listeners or 0),
-                )
-    elif kind == "labels":
-        yield from label_rows(con)
+def digests(con: duckdb.DuckDBPyConnection, kind: str) -> str:
+    # Every row of the kind with its digest, after staging what the kind's query reads.
+    spec = KINDS[kind]
+    if spec.stage:
+        spec.stage(con)
+    return f"""
+        SELECT id, md5_number(to_json(q)::VARCHAR || '{SEARCH_FORMAT}') AS digest, q AS source
+        FROM ({spec.query(con)}) AS q({", ".join(spec.columns)})
+    """
+
+
+def record(con: duckdb.DuckDBPyConnection, kind: str, relation: str) -> None:
+    con.execute("BEGIN")
+    con.execute(f"DELETE FROM state.main.{kind}")
+    con.execute(f"INSERT INTO state.main.{kind} SELECT id, digest FROM {relation}")
+    con.execute("COMMIT")
+
+
+def push(con: duckdb.DuckDBPyConnection, kind: str, upserts: list[tuple], deleted: list[str]) -> None:
+    fields = KINDS[kind].fields
+    path = work / "tmp" / f"delta-search-{kind}-{os.getpid()}.sqlite"
+    try:
+        if kind == "labels":
+            releases = ()
+            if upserts:
+                con.execute("CREATE OR REPLACE TEMP TABLE touched_labels AS SELECT unnest(?::UUID[]) AS label",
+                            [[row[0] for row in upserts]])
+                releases = label_releases(con, "AND lr.label IN (SELECT label FROM touched_labels)")
+            redirects = [(old, row[0]) for row in upserts for old in row[-1]]
+            write_labels_delta(path, fields, [row[:-1] for row in upserts], deleted, releases, redirects)
+        else:
+            write_search_delta(path, fields, upserts, deleted)
+        push_delta(kind, path)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def sync(kind: str, bulk: bool = False, dry_run: bool = False) -> None:
-    cols = TABLES[kind]
-    with connect_duckdb() as con, closing(open_state()) as state:
-        if kind == "labels" and not table_exists(con, kind):
-            log("sync/labels: labels table not present in build.duckdb, skipping")
+    spec = KINDS[kind]
+    sent = f"state.main.{kind}"
+    changed = f"SELECT id, digest, source FROM {SCRATCH}.fresh WHERE source IS NOT NULL"
+    with connect() as con:
+        if absent(con, kind):
             return
-        existing = {
-            entity_id: (rowid, digest)
-            for entity_id, rowid, digest in state.execute(f"SELECT id, rowid, hash FROM {kind}")
-        }
-        next_rowid = state.execute(f"SELECT coalesce(max(rowid), 0) FROM {kind}").fetchone()[0] + 1
-        upserts = []
-        state_updates = []
-        redirects = []
-        changed = 0
-        for row in iter_duckdb_rows(con, kind):
-            entity_id = row[0]
-            prev = existing.pop(entity_id, None)
-            digest = row_hash(row)
-            if prev is not None and prev[1] == digest:
-                continue
-            changed += 1
-            if dry_run or (not bulk and changed > SEARCH_LIMIT):
-                continue
-            if kind == "labels":
-                redirects.extend((old, entity_id) for old in row[-1])
-                row = row[:-2]
-            rowid = prev[0] if prev else next_rowid
-            if not prev:
-                next_rowid += 1
-            upserts.append(row)
-            state_updates.append((entity_id, rowid, digest))
-
-        log(f"sync/{kind}: {changed} upserts, {len(existing)} deletes")
-        if dry_run or not (changed or existing):
+        # Every row's digest, and the row itself only where the origin does not have that digest.
+        con.execute(f"""
+            CREATE TABLE {SCRATCH}.fresh AS
+            SELECT f.id, f.digest, CASE WHEN s.digest IS DISTINCT FROM f.digest THEN f.source END AS source
+            FROM ({digests(con, kind)}) f
+            LEFT JOIN {sent} s ON s.id = f.id
+        """)
+        con.execute(f"CREATE TABLE {SCRATCH}.removed AS SELECT id FROM {sent} ANTI JOIN {SCRATCH}.fresh USING (id)")
+        upserts = con.execute(f"SELECT count(*) FROM ({changed})").fetchone()[0]
+        deletes = con.execute(f"SELECT count(*) FROM {SCRATCH}.removed").fetchone()[0]
+        log(f"sync/{kind}: {upserts} upserts, {deletes} deletes")
+        if dry_run or not (upserts or deletes):
             return
-        check_limit(f"sync/{kind}", changed + len(existing), SEARCH_LIMIT, bulk)
-        deleted = list(existing)
-        path = work / "tmp" / f"delta-search-{kind}-{os.getpid()}.sqlite"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if kind == "labels":
-                releases = ()
-                if upserts:
-                    con.execute("CREATE TEMP TABLE touched_labels AS SELECT unnest(?::UUID[]) AS label",
-                                [[row[0] for row in upserts]])
-                    releases = label_releases(con, "AND lr.label IN (SELECT label FROM touched_labels)")
-                write_labels_delta(path, cols, upserts, deleted, releases, redirects)
-            else:
-                write_search_delta(path, cols, upserts, deleted)
-            push_delta(kind, path)
-        finally:
-            path.unlink(missing_ok=True)
-        state.executemany(f"INSERT OR REPLACE INTO {kind} VALUES (?, ?, ?)", state_updates)
-        state.executemany(f"DELETE FROM {kind} WHERE id = ?", ((eid,) for eid in deleted))
-        state.commit()
+        check_limit(f"sync/{kind}", upserts + deletes, SEARCH_LIMIT, bulk)
+        rows = con.cursor().execute(f"SELECT unnest(source) FROM ({changed})")
+        while batch := rows.fetchmany(CHUNK_ROWS):
+            push(con, kind, [spec.row(row) for row in batch], [])
+        rows = con.cursor().execute(f"SELECT id FROM {SCRATCH}.removed")
+        while batch := rows.fetchmany(CHUNK_ROWS):
+            push(con, kind, [], [entity_id for (entity_id,) in batch])
+        # The state moves once the origin has everything: a run that stops part way sends it all again.
+        con.execute("BEGIN")
+        con.execute(f"DELETE FROM {sent} WHERE id IN (SELECT id FROM ({changed}) UNION ALL SELECT id FROM {SCRATCH}.removed)")
+        con.execute(f"INSERT INTO {sent} SELECT id, digest FROM ({changed})")
+        con.execute("COMMIT")
         log(f"sync/{kind}: pushed to origin")
 
 
-def record_state(kind: str, sqlite_path: Path) -> None:
-    with closing(sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)) as src, closing(open_state()) as state:
-        state.execute(f"DELETE FROM {kind}")
+def seed(kind: str, out_dir: Path) -> None:
+    spec = KINDS[kind]
+    path = out_dir / f"{kind}.sqlite"
+    with connect() as con:
+        if absent(con, kind):
+            return
+        log(f"search/{kind}: querying build.duckdb")
+        con.execute(f"CREATE TABLE {SCRATCH}.fresh AS {digests(con, kind)}")
+        db = init_sqlite(path, spec.schema)
+        marks = ", ".join("?" for _ in range(len(spec.fields) + 1))
+        rows = con.cursor().execute(f"SELECT unnest(source) FROM {SCRATCH}.fresh ORDER BY {spec.order}")
+        count = 0
+        redirects = []
+        while batch := rows.fetchmany(25_000):
+            found = [spec.row(row) for row in batch]
+            db.executemany(f"INSERT INTO {kind} VALUES ({marks})",
+                           [(count + n, *row[:len(spec.fields)]) for n, row in enumerate(found, 1)])
+            db.commit()
+            count += len(found)
+            if kind == "labels":
+                redirects.extend((old, row[0]) for row in found for old in row[-1])
+            if count % 500_000 == 0:
+                log(f"search/{kind}: inserted {count}")
         if kind == "labels":
-            with connect_duckdb() as con:
-                rowids = dict(src.execute("SELECT id, rowid FROM labels"))
-                state.executemany("INSERT INTO labels VALUES (?, ?, ?)", (
-                    (row[0], rowids[row[0]], row_hash(row)) for row in iter_duckdb_rows(con, kind)
-                ))
-        else:
-            cols = ", ".join(TABLES[kind])
-            cursor = src.execute(f"SELECT rowid, {cols} FROM {kind} ORDER BY rowid")
-            state.executemany(f"INSERT INTO {kind} VALUES (?, ?, ?)", (
-                (row[1], row[0], row_hash(row[1:])) for row in cursor
-            ))
-        state.commit()
-        log(f"record-state/{kind}: recorded {state.total_changes} changes from {sqlite_path}")
+            db.executemany("INSERT OR REPLACE INTO label_redirects VALUES (?, ?)", redirects)
+            db.executemany("INSERT OR REPLACE INTO label_releases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           label_releases(con))
+            db.commit()
+        record(con, kind, f"{SCRATCH}.fresh")
+    # DuckDB is closed first: SQLite sorts the indexes in memory, and the two together can outgrow the container.
+    log(f"search/{kind}: building indexes & FTS5 ({count} rows)")
+    db.executescript(spec.indexes)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.commit()
+    db.close()
+    log(f"search/{kind}: done ({path.stat().st_size / 1_048_576:.1f} MiB)")
+
+
+def record_state(kind: str) -> None:
+    with connect() as con:
+        if absent(con, kind):
+            return
+        record(con, kind, f"({digests(con, kind)})")
+        count = con.execute(f"SELECT count(*) FROM state.main.{kind}").fetchone()[0]
+        log(f"record-state/{kind}: the origin has the build store's {count} rows")
+
+
+def kinds(arg: str | None) -> list[str]:
+    return list(KINDS) if arg in (None, "all") else [arg]
 
 
 def main() -> None:
     cmd = sys.argv[1]
-    if cmd == "record-state":
-        kind = sys.argv[2]
-        sqlite_path = Path(sys.argv[3])
-        record_state(kind, sqlite_path)
-    elif cmd == "sync":
+    args = sys.argv[2:]
+    if cmd == "sync":
         bulk = os.environ.get("ALLOW_BULK") == "1"
         dry_run = os.environ.get("DRY_RUN") == "1"
-        kinds = list(TABLES) if len(sys.argv) < 3 or sys.argv[2] == "all" else [sys.argv[2]]
-        for kind in kinds:
+        for kind in kinds(args[0] if args else None):
             sync(kind, bulk=bulk, dry_run=dry_run)
+    elif cmd == "seed":
+        for kind in kinds(args[1] if len(args) > 1 else None):
+            seed(kind, Path(args[0]))
+    elif cmd == "record-state":
+        for kind in kinds(args[0] if args else None):
+            record_state(kind)
     else:
         raise SystemExit(f"Unknown command: {cmd}")
 
