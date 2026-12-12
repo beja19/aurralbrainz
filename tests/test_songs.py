@@ -145,6 +145,35 @@ class SongsTest(unittest.TestCase):
                     self.assertEqual(found, [("first", "mix", 900), ("second", "ep", 800)])
 
 
+class UnplayedTest(unittest.TestCase):
+    def test_a_floor_of_zero_takes_songs_nobody_played(self):
+        rows = [("played", "Rather Be", 900, "album"), ("unplayed", "The Shape of Punk to Come", None, "album")]
+        names = {value: name for name, value in recording_ids(rows).items()}
+        for floor, expected in ((1, ["played"]), (0, ["played", "unplayed"])):
+            con = build.connect()
+            self.addCleanup(con.close)
+            fill(con, rows)
+            path = Path(SCRATCH.name) / "unplayed.sqlite"
+            search_index.build_tracks_db(con, path, floor)
+            index = sqlite3.connect(path)
+            indexed = sorted(names[row[0]] for row in index.execute("SELECT id FROM tracks"))
+            listeners = dict(index.execute("SELECT id, listeners FROM tracks").fetchall())
+            index.close()
+            with mock.patch.object(search_sync, "TRACK_MIN_LISTENERS", floor):
+                synced = sorted(names[row[0]] for row in search_sync.iter_duckdb_rows(con, "tracks"))
+            with self.subTest(floor=floor):
+                self.assertEqual(indexed, expected)
+                self.assertEqual(synced, expected)
+                if floor == 0:
+                    self.assertEqual(listeners[recording_ids(rows)["unplayed"]], 0)
+        con = build.connect()
+        self.addCleanup(con.close)
+        fill(con, rows)
+        build.track_pieces(con)
+        (tracks,) = con.execute("SELECT tracks FROM piece_tracks").fetchone()
+        self.assertEqual([names[track["recordingId"]] for track in json.loads(tracks)], ["played"])
+
+
 class IdsTest(unittest.TestCase):
     def test_search_and_isrc_agree_when_releases_credit_different_artists(self):
         rows = [

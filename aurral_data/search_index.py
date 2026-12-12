@@ -509,7 +509,7 @@ def tracks_query(min_listeners: int, con: duckdb.DuckDBPyConnection | None = Non
             t.listeners,
             c.aliases,
             {ra_select}
-        FROM ({songs()}) t
+        FROM ({songs(min_listeners <= 0)}) t
         JOIN summaries s ON s.rg = t.rg
         LEFT JOIN dedup_core c ON c.id = t.artist
         {ra_join}
