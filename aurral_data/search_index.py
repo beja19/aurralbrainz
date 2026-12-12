@@ -6,6 +6,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import duckdb
@@ -54,13 +55,21 @@ def cross_script_aliases(canonical: str, aliases: list[str] | None, limit: int =
     return (opposite + same)[:limit]
 
 
+@lru_cache(maxsize=100_000)
+def credit_aliases(name: str, aliases_json: str | None) -> tuple[str, ...]:
+    # An artist's aliases are the same on every album and track that credits them.
+    return tuple(cross_script_aliases(name, parse_json_aliases(aliases_json)))
+
+
 def search_folded(
     primary_texts: tuple[str, ...],
     alias_groups: tuple[tuple[str, list[str] | None], ...],
+    credit: tuple[str, ...] = (),
 ) -> str:
     selected: list[str] = []
     for canonical, aliases in alias_groups:
         selected.extend(cross_script_aliases(canonical, aliases))
+    selected.extend(credit)
     base = folded_tokens(*primary_texts, *selected)
     parts: list[str] = [base] if base else []
     seen: set[str] = set(base.split()) if base else set()
@@ -431,7 +440,8 @@ def album_row(source: tuple) -> tuple:
         cover,
         search_folded(
             (title, artist_name),
-            ((title, parse_json_aliases(title_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
+            ((title, parse_json_aliases(title_aliases)),),
+            credit_aliases(artist_name, artist_aliases),
         ),
         int(listeners or 0),
     )
@@ -494,7 +504,8 @@ def track_row(source: tuple) -> tuple:
         int(duration_ms) if duration_ms is not None else None,
         search_folded(
             (title, artist_name),
-            ((title, parse_json_aliases(rec_aliases)), (artist_name, parse_json_aliases(artist_aliases))),
+            ((title, parse_json_aliases(rec_aliases)),),
+            credit_aliases(artist_name, artist_aliases),
         ),
         int(listeners or 0),
     )
