@@ -931,6 +931,9 @@ function lookupIds(db: DatabaseSync, keys: string[]) {
 
 function cacheControlForDoc(key: string): string {
   if (key === "_meta/status.json") return "no-store";
+  if (key === "v1/playlists" || key.startsWith("v1/playlist-artists/")) {
+    return "public, max-age=3600, stale-while-revalidate=3600";
+  }
   if (key === "v1/fresh-releases") return FRESH_CACHE_CONTROL;
   if (key === "v1/pool-stats") return POOL_STATS_CACHE_CONTROL;
   return DOC_CACHE_CONTROL;

@@ -1,4 +1,6 @@
 import os
+import re
+import unicodedata
 from pathlib import Path
 
 import asyncpg
@@ -10,6 +12,11 @@ PRIOR_VOTES = 2.0
 SUBGENRE_WEIGHT = 0.75
 MIN_DIRECT_FOR_SUBGENRE = 2
 SMALL_ARTIST_MAX_VOTES = 3
+
+
+def genre_key(name: str) -> str:
+    text = unicodedata.normalize("NFKD", name).lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
 
 
 async def export(folder: Path) -> tuple[Path, Path]:

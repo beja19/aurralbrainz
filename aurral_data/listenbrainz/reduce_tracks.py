@@ -2,14 +2,18 @@ import os
 import shutil
 import sys
 import tarfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
 
+from recent import reduce_recent
+
 out_dir = Path(sys.argv[1])
 source = Path(sys.argv[2])
 tmp = out_dir / "tmp"
-for sub in ("recording", "release", "tmp"):
+today = datetime.now(timezone.utc).date()
+for sub in ("recording", "release", "recent", "tmp"):
     (out_dir / sub).mkdir(parents=True, exist_ok=True)
 
 con = duckdb.connect()
@@ -19,6 +23,7 @@ con.execute(f"SET temp_directory='{tmp}'")
 
 
 def reduce(file: Path, stem: str) -> None:
+    reduce_recent(con, file, out_dir / "recent" / f"{stem}.parquet", today)
     for kind in ("recording", "release"):
         target = out_dir / kind / f"{stem}.parquet"
         if target.exists():
@@ -47,4 +52,8 @@ with tarfile.open(source, "r:") as archive:
         reduce(extracted, stem)
         extracted.unlink()
         print(stem, flush=True)
+cutoff = (datetime.now(timezone.utc) - timedelta(days=28)).timestamp()
+for file in (out_dir / "recent").glob("*.parquet"):
+    if file.stat().st_mtime < cutoff:
+        file.unlink()
 print("DONE", flush=True)
