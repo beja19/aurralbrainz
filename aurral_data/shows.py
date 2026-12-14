@@ -17,7 +17,11 @@ from origin_sync import push_delta
 
 FEED = "https://app.ticketmaster.com/discovery-feed/v2/events"
 MBID = re.compile(r"(?:^|;)musicbrainz_id=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:;|$)", re.I)
-PASS = re.compile(r"\b(?:multi|\d+|two|three|four)[ -]?(?:day|night)s?\s+pass\b", re.I)
+MULTI_DAY_TICKET = re.compile(
+    r"\b(?:(?:multi|[2-9]|\d{2,}|two|three|four|five|six|seven)[ -]?(?:day|night)s?|weekend)\s+"
+    r"(?:(?:festival|ga|gen adm|general admission)\s+)?(?:pass(?:es)?|tickets?|bundles?)\b",
+    re.I,
+)
 
 
 def country_rows(feed):
@@ -130,7 +134,7 @@ def write_snapshot(path, shows, names):
     try:
         db.execute("CREATE TABLE upserts (body TEXT NOT NULL)")
         for group in events.values():
-            singles = [show for show in group if not PASS.search(show["eventName"])]
+            singles = [show for show in group if not MULTI_DAY_TICKET.search(show["eventName"])]
             for show in singles or group:
                 db.execute("INSERT INTO upserts VALUES (?)", (json.dumps(show, separators=(",", ":")),))
         if not db.total_changes:
