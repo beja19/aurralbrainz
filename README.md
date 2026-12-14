@@ -30,6 +30,7 @@ The origin server in `origin/server.ts` serves dictionary-compressed JSON docume
 | `v1/pool-stats` | Listener-weighted ListenBrainz pool baselines: artist popularity buckets & percentiles, genre shares, and release-decade shares |
 | `v1/search?q=` | Unified search across artists, albums, tracks, and labels |
 | `v1/search/artist`, `/album`, `/track`, `/label` | Per-kind FTS5 search (track and album search accept `artist=` to filter) |
+| `v1/shows?artist=`, `v1/shows?lat=&lon=` | Tour dates by artist MBID or regional candidates by whole-degree coordinates. Clients filter by distance locally. |
 | `v1/ids?keys=` | Up to 100 keys per request: `isrc:<code>` returns the recording, its best-known album, and its artist; `deezer-album:<id>` returns the album and artist; `deezer-artist:<id>` returns the artist |
 | `_meta/status.json` | Latest pipeline run status, MusicBrainz watermark, and catalog counts (`no-store`) |
 
@@ -125,6 +126,8 @@ Run `sh $REPO/deploy/seed_origin.sh` to build the initial SQLite databases in `$
 
 ### 5. Enable daily sync
 
+Optionally set `TICKETMASTER_API_KEY` in the build host's protected `$DATA_DIR/.origin` file to refresh shows from the Ticketmaster Discovery Feed daily. Only the builder needs the key. The origin keeps the last successful snapshot for up to three days if a refresh fails.
+
 ```sh
 cp $REPO/deploy/aurral-data-daily.* /etc/systemd/system/
 systemctl enable --now aurral-data-daily.timer
@@ -145,5 +148,7 @@ In Aurral, open Settings, search for **Metadata**, and enter your hostname in **
 ## Credits
 
 The MusicBrainz SQL comes from the Lidarr metadata server by way of [blampe/hearring-aid](https://github.com/blampe/hearring-aid) and [statichum/brainzmash-hearring-aid](https://github.com/statichum/brainzmash-hearring-aid). The data comes from [MusicBrainz](https://musicbrainz.org) and [ListenBrainz](https://listenbrainz.org) under their licenses. If AurralBrainz is useful to you, consider [supporting MetaBrainz](https://metabrainz.org/donate).
+
+Optional concert listings come from the Ticketmaster Discovery Feed. Each listing links to the original event page.
 
 GPL-3.0, like the code it grew from.

@@ -540,3 +540,26 @@ describe("aurral-data origin server", () => {
     }
   });
 });
+
+it("serves complete concert snapshots by artist or region, including across the date line", async () => {
+  const { dir, baseUrl } = await createTestEnv();
+  const mbid = "11111111-2222-3333-4444-555555555555";
+  const artist = `${baseUrl}/v1/shows?artist=${mbid}`;
+  assert.deepEqual(await (await fetch(artist)).json(), { shows: [] });
+  const path = join(dir, "shows.sqlite");
+  const delta = new DatabaseSync(path);
+  delta.exec("CREATE TABLE upserts (body TEXT)");
+  const concert = { id: "one", artists: [{ mbid }], latitude: 5, longitude: -179 };
+  delta.prepare("INSERT INTO upserts VALUES (?)").run(JSON.stringify(concert));
+  applyDeltaFile(dir, "shows", path, 0);
+  assert.deepEqual(await (await fetch(`${baseUrl}/v1/shows?lat=5&lon=179`)).json(), { shows: [concert] });
+  assert.deepEqual(await (await fetch(`${baseUrl}/v1/shows?lat=5&lon=0`)).json(), { shows: [] });
+  assert.equal((await fetch(`${baseUrl}/v1/shows?lat=5`)).status, 400);
+  delta.exec("DELETE FROM upserts");
+  assert.throws(() => applyDeltaFile(dir, "shows", path, 0), /Empty/);
+  assert.deepEqual(await (await fetch(artist)).json(), { shows: [concert] });
+  delta.prepare("INSERT INTO upserts VALUES (?)").run(JSON.stringify({ ...concert, id: "two" }));
+  delta.close();
+  applyDeltaFile(dir, "shows", path, 0);
+  assert.deepEqual(await (await fetch(artist)).json(), { shows: [{ ...concert, id: "two" }] });
+});
