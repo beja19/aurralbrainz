@@ -55,6 +55,15 @@ class CatalogArtworkResolverTest(unittest.TestCase):
         self.con.execute("CREATE TABLE recordings (recording UUID, rg UUID, artist UUID)")
         self.con.execute("CREATE TABLE recording_stats (recording UUID, listeners BIGINT)")
 
+    def test_only_apple_receives_the_catalog_user_agent(self):
+        with mock.patch.object(self.artwork, "urlopen") as fetch:
+            fetch.return_value.__enter__.return_value.read.return_value = b"{}"
+            self.artwork.fetch_json("https://api.deezer.com/artist/1")
+            self.artwork.fetch_json("https://itunes.apple.com/lookup?id=2", "apple")
+        deezer, apple = (call.args[0] for call in fetch.call_args_list)
+        self.assertFalse(deezer.has_header("User-agent"))
+        self.assertEqual(apple.get_header("User-agent"), self.artwork.USER_AGENT)
+
     def test_valid_deezer_image_rejects_empty_and_placeholder_hashes(self):
         good = "https://cdn-images.dzcdn.net/images/artist/11bb577914e43f2f81c9fc55b2d7000a/1000x1000-000000-80-0-0.jpg"
         empty = "https://cdn-images.dzcdn.net/images/artist//1000x1000-000000-80-0-0.jpg"

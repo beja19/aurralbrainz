@@ -168,7 +168,9 @@ def artwork_result(source: Source, payload: dict) -> tuple[str | None, int]:
 
 
 def fetch_json(url: str, provider: str = "deezer") -> dict | None:
-    request = Request(url, headers={"User-Agent": USER_AGENT})
+    request = Request(url)
+    if provider == "apple":
+        request.add_unredirected_header("User-Agent", USER_AGENT)
     for attempt in range(4):
         try:
             with urlopen(request, timeout=10) as response:
