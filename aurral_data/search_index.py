@@ -391,13 +391,33 @@ def artist_row(source: tuple) -> tuple:
     )
 
 
+def stage_artist_aliases(con: duckdb.DuckDBPyConnection) -> None:
+    # Each artist's effective aliases, selected once for every album that credits them. An artist's raw
+    # alias list can be long (Various Artists carries 178) and an edit to any entry would otherwise change
+    # the digest of every album they made: only the cross-script aliases a search row carries are staged.
+    rows = con.execute("""
+        SELECT id::VARCHAR, name, json_extract(doc, '$.aliases')::VARCHAR AS aliases
+        FROM (SELECT DISTINCT ON (id) id, name, doc FROM core)
+        WHERE json_extract(doc, '$.aliases') IS NOT NULL
+    """).fetchall()
+    ids = [artist for artist, _, _ in rows]
+    aliases = [
+        json.dumps(cross_script_aliases(name or "", parse_json_aliases(raw)), separators=(",", ":"), ensure_ascii=False)
+        for _, name, raw in rows
+    ]
+    con.execute(f"""
+        CREATE OR REPLACE TABLE {SCRATCH}.artist_search_aliases AS
+        SELECT unnest(?::VARCHAR[]) AS id, unnest(?::VARCHAR[]) AS aliases
+    """, [ids, aliases])
+
+
 def albums_query(con: duckdb.DuckDBPyConnection) -> str:
     has_aa = table_exists(con, "album_aliases")
     aa_select = "aa.aliases" if has_aa else "CAST(NULL AS VARCHAR[])"
     aa_join = "LEFT JOIN (SELECT DISTINCT ON (rg) rg, aliases FROM album_aliases) aa ON aa.rg = s.rg" if has_aa else ""
     return f"""
         WITH dedup_core AS (
-            SELECT DISTINCT ON (id) id, name, json_extract(doc, '$.aliases') AS aliases FROM core
+            SELECT DISTINCT ON (id) id, name FROM core
         ),
         dedup_summaries AS (
             SELECT DISTINCT ON (rg) rg, title, artistId, type, secondaryTypes, firstReleaseDate, cover, bootlegOnly
@@ -416,10 +436,11 @@ def albums_query(con: duckdb.DuckDBPyConnection) -> str:
             s.firstReleaseDate,
             s.cover,
             coalesce(st.listeners, 0) AS listeners,
-            c.aliases,
+            a.aliases,
             {aa_select}
         FROM dedup_summaries s
         LEFT JOIN dedup_core c ON c.id = s.artistId
+        LEFT JOIN {SCRATCH}.artist_search_aliases a ON a.id = s.artistId::VARCHAR
         LEFT JOIN dedup_stats st ON st.rg = s.rg
         {aa_join}
         WHERE NOT s.bootlegOnly AND length(trim(coalesce(s.title, ''))) > 0
@@ -441,7 +462,9 @@ def album_row(source: tuple) -> tuple:
         search_folded(
             (title, artist_name),
             ((title, parse_json_aliases(title_aliases)),),
-            credit_aliases(artist_name, artist_aliases),
+            # Already the artist's effective aliases: the query reads them from the staged table, and
+            # selecting a second time is not idempotent for every mixed-script artist.
+            tuple(parse_json_aliases(artist_aliases)),
         ),
         int(listeners or 0),
     )
@@ -613,6 +636,7 @@ KINDS = {
         order="source.listeners DESC, id ASC",
         schema=ALBUMS_SCHEMA,
         indexes=ALBUMS_INDEXES,
+        stage=stage_artist_aliases,
     ),
     "tracks": Kind(
         fields=("id", "title", "title_key", "artist_id", "artist_name", "album_id", "album_title", "cover", "duration_ms", "folded", "listeners"),

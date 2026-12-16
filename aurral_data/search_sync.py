@@ -13,9 +13,10 @@ root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
 work = Path(os.environ.get("WORK", root / "work"))
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "100000"))
 CHUNK_ROWS = 100_000
-# Part of every digest. The digest is of the query's row, so raise this when search_index.py changes how a
-# query row becomes a search row: every row is then sent again.
-SEARCH_FORMAT = 1
+# Part of every digest, per kind. The digest is of the query's row, so raise a kind's version when
+# search_index.py changes how that kind's query row becomes a search row: every row of the kind is then sent
+# again, and the other kinds are left alone.
+SEARCH_FORMAT = {"artists": 1, "albums": 2, "tracks": 1, "labels": 1}
 
 
 @contextmanager
@@ -58,7 +59,7 @@ def digests(con: duckdb.DuckDBPyConnection, kind: str) -> str:
     if spec.stage:
         spec.stage(con)
     return f"""
-        SELECT id, md5_number(to_json(q)::VARCHAR || '{SEARCH_FORMAT}') AS digest, q AS source
+        SELECT id, md5_number(to_json(q)::VARCHAR || '{SEARCH_FORMAT[kind]}') AS digest, q AS source
         FROM ({spec.query(con)}) AS q({", ".join(spec.columns)})
     """
 

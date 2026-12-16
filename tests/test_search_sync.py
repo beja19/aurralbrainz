@@ -30,10 +30,10 @@ class OriginSyncTest(unittest.TestCase):
                                           ORIGIN_SEED_DB="", MIN_FREE_BYTES="0", SKIP_STATE_UPDATE="0"))
         self.notify = self.enterContext(mock.patch.object(build, "send_gotify"))
 
-    def query(self, path, sql):
+    def query(self, path, sql, params=()):
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
-            return db.execute(sql).fetchall()
+            return db.execute(sql, params).fetchall()
         finally:
             db.close()
 
@@ -111,9 +111,77 @@ class OriginSyncTest(unittest.TestCase):
         with mock.patch.object(search_sync, "push_delta") as pushed:
             search_sync.sync("tracks")
         pushed.assert_not_called()
-        with mock.patch.object(search_sync, "SEARCH_FORMAT", search_sync.SEARCH_FORMAT + 1):
+        with mock.patch.dict(search_sync.SEARCH_FORMAT, {"tracks": 2}):
             search_sync.sync("tracks")
         self.assertEqual(self.query(path, "SELECT title FROM tracks"), [("Unsent",)])
+
+    def album_store(self, artists, releases):
+        # artists: {MBID: (name, aliases or None)}; releases: [(release group, title, artist MBID)]
+        with build.connect() as con:
+            con.execute("CREATE OR REPLACE TABLE core (id UUID, name VARCHAR, image VARCHAR, genres VARCHAR[], doc VARCHAR)")
+            con.execute("CREATE OR REPLACE TABLE artist_stats (artist UUID, listeners BIGINT)")
+            con.execute("CREATE OR REPLACE TABLE album_stats (rg UUID, listeners BIGINT)")
+            con.execute("CREATE OR REPLACE TABLE summaries (rg UUID, title VARCHAR, artistId UUID, type VARCHAR, secondaryTypes VARCHAR[], firstReleaseDate VARCHAR, cover VARCHAR, bootlegOnly BOOLEAN)")
+            for artist, (name, aliases) in artists.items():
+                doc = json.dumps({"aliases": aliases}) if aliases is not None else "{}"
+                con.execute("INSERT INTO core VALUES (?, ?, NULL, [], ?)", [artist, name, doc])
+            for rg, title, artist in releases:
+                con.execute("INSERT INTO summaries VALUES (?, ?, ?, 'Album', [], '2020-01-01', NULL, false)", [rg, title, artist])
+
+    def test_album_sync_ignores_an_alias_edit_that_never_reaches_the_search_row(self):
+        various, hits, oil, diesel = (str(UUID(int=i)) for i in range(1, 5))
+        releases = [(hits, "Hits", various), (diesel, "Diesel and Dust", oil)]
+        self.album_store({various: ("Various Artists", ["VA"]), oil: ("Midnight Oil", ["Midnight Oil Band"])}, releases)
+        path = self.origin / "albums.sqlite"
+        search_sync.seed("albums", self.origin)
+        self.assertEqual(self.query(path, "SELECT count(*) FROM albums"), [(2,)])
+        # Latin aliases on Latin-named artists: neither artist's row carries an alias, so neither changes.
+        self.album_store({various: ("Various Artists", ["VA", "Various", "V.A."]),
+                          oil: ("Midnight Oil", ["Midnight Oil Band", "Midnight Oil Band AU"])}, releases)
+        with mock.patch.object(search_sync, "push_delta") as pushed:
+            search_sync.sync("albums")
+        pushed.assert_not_called()
+
+    def test_album_sync_pushes_only_the_albums_of_an_artist_whose_effective_aliases_change(self):
+        various, hits, oil, diesel = (str(UUID(int=i)) for i in range(1, 5))
+        releases = [(hits, "Hits", various), (diesel, "Diesel and Dust", oil)]
+        self.album_store({various: ("Various Artists", ["VA"]), oil: ("Midnight Oil", None)}, releases)
+        path = self.origin / "albums.sqlite"
+        search_sync.seed("albums", self.origin)
+        self.album_store({various: ("Various Artists", ["VA", "\u4ed6"]), oil: ("Midnight Oil", None)}, releases)
+        with mock.patch.object(search_sync, "push", wraps=search_sync.push) as push:
+            search_sync.sync("albums")
+            pushed = [row[0] for call in push.call_args_list for row in call.args[2]]
+        self.assertEqual(pushed, [hits])
+        self.assertEqual(self.query(path, "SELECT folded FROM albums WHERE id = ?", (hits,)), [("\u4ed6 VA",)])
+
+    def test_album_sync_publishes_the_effective_aliases_of_a_mixed_script_artist(self):
+        artist, album = str(UUID(int=1)), str(UUID(int=2))
+        name = "Sigur R\u00f3s"
+        raw = ["Sigur Ros", "\u30b7\u30ac\u30fc\u30fb\u30ed\u30b9", "sigur r\u00f3s", "J\u00f3nsi", "\u30b7\u30ac\u30fc\u30fb\u30ed\u30b9"]
+        self.album_store({artist: (name, raw)}, [(album, "Takk\u2026", artist)])
+        search_sync.seed("albums", self.origin)
+        folded = self.query(self.origin / "albums.sqlite", "SELECT folded FROM albums WHERE id = ?", (album,))[0][0]
+        expected = search_index.search_folded(("Takk\u2026", name), (("Takk\u2026", []),),
+                                              search_index.credit_aliases(name, json.dumps(raw)))
+        self.assertEqual(folded, expected)
+        self.assertEqual(folded, "takk \u30b7\u30ac\u30fc\u30ed\u30b9 \u30b7\u30ac\u30fc\u30fb\u30ed\u30b9 J\u00f3nsi")
+
+    def test_format_bump_sends_one_kind_again(self):
+        artist, album = str(UUID(int=1)), str(UUID(int=2))
+        self.album_store({artist: ("Midnight Oil", None)}, [(album, "Diesel and Dust", artist)])
+        search_sync.seed("artists", self.origin)
+        search_sync.seed("albums", self.origin)
+        with mock.patch.object(search_sync, "push_delta") as pushed:
+            search_sync.sync("artists")
+            search_sync.sync("albums")
+        pushed.assert_not_called()
+        with mock.patch.dict(search_sync.SEARCH_FORMAT, {"albums": 3}), \
+                mock.patch.object(search_sync, "push_delta") as pushed:
+            search_sync.sync("artists")
+            pushed.assert_not_called()
+            search_sync.sync("albums")
+            pushed.assert_called_once()
 
     def test_label_sync_tracks_the_whole_catalog_and_removal_of_last_release(self):
         label, album, artist = (str(UUID(int=i)) for i in range(1, 4))
@@ -227,9 +295,11 @@ class OriginSyncTest(unittest.TestCase):
 
 class SearchRowTest(unittest.TestCase):
     # A search row's digest is of the query row it is made from. When these rows are meant to change, raise
-    # search_sync.SEARCH_FORMAT along with them, so the origin gets every row again.
-    def test_query_rows_become_these_search_rows_at_format_1(self):
-        self.assertEqual(search_sync.SEARCH_FORMAT, 1)
+    # that kind's version in search_sync.SEARCH_FORMAT along with them, so the origin gets every row of the
+    # kind again. An album row's artist aliases are the artist's effective aliases, staged by
+    # search_index.stage_artist_aliases.
+    def test_query_rows_become_these_search_rows_at_these_formats(self):
+        self.assertEqual(search_sync.SEARCH_FORMAT, {"artists": 1, "albums": 2, "tracks": 1, "labels": 1})
         sigur_ros = '["\u30b7\u30ac\u30fc\u30fb\u30ed\u30b9"]'
         cases = {
             "artists": (
