@@ -8,7 +8,7 @@ import { createGunzip } from "node:zlib";
 const DEFAULT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
 const BATCH_SIZE = 2000;
 
-export type ApplyMode = "docs" | "artists" | "albums" | "tracks" | "labels" | "ids";
+export type ApplyMode = "docs" | "artists" | "albums" | "tracks" | "labels" | "ids" | "shows";
 
 const SEARCH_TABLES = {
   artists: {
@@ -303,6 +303,32 @@ export function applyDeltaFile(dataDir: string, mode: ApplyMode, deltaPath: stri
     }
   }
 
+  if (mode === "shows") {
+    const db = openWritable(join(dataDir, "docs.sqlite"));
+    try {
+      db.prepare("ATTACH DATABASE ? AS delta").run(deltaPath);
+      db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS shows (
+          id TEXT PRIMARY KEY NOT NULL, lat REAL, lon REAL, body TEXT NOT NULL, updated INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS shows_location ON shows(lat, lon);
+        CREATE TABLE IF NOT EXISTS show_artists (artist TEXT, id TEXT, PRIMARY KEY (artist, id)) WITHOUT ROWID;
+        DELETE FROM shows;
+        DELETE FROM show_artists;
+        INSERT INTO shows SELECT body ->> '$.id', body ->> '$.latitude', body ->> '$.longitude', body, unixepoch()
+          FROM delta.upserts;
+        INSERT INTO show_artists SELECT a.value ->> '$.mbid', s.id FROM shows s, json_each(s.body, '$.artists') a;
+      `);
+      const upserts = Number(db.prepare("SELECT count(*) AS n FROM shows").get()?.n);
+      if (!upserts) throw new Error("Empty concert snapshot");
+      db.exec("COMMIT");
+      return { mode, upserts };
+    } finally {
+      db.close();
+    }
+  }
+
   if (mode === "ids") {
     const db = openWritable(join(dataDir, "tracks.sqlite"));
     try {
@@ -477,8 +503,8 @@ export function applyDeltaFile(dataDir: string, mode: ApplyMode, deltaPath: stri
 
 async function main() {
   const mode = process.argv[2] as ApplyMode | undefined;
-  if (!mode || !["docs", "artists", "albums", "tracks", "labels", "ids"].includes(mode)) {
-    throw new Error("Usage: node apply.ts <docs|artists|albums|tracks|labels|ids> [--gzip] [delta-file]");
+  if (!mode || !["docs", "artists", "albums", "tracks", "labels", "ids", "shows"].includes(mode)) {
+    throw new Error("Usage: node apply.ts <docs|artists|albums|tracks|labels|ids|shows> [--gzip] [delta-file]");
   }
   const dataDir = process.env.DATA_DIR ?? "/data";
   const minFreeBytes = Number.parseInt(process.env.MIN_FREE_BYTES ?? String(DEFAULT_MIN_FREE_BYTES), 10);

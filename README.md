@@ -22,10 +22,15 @@ The origin server in `origin/server.ts` serves dictionary-compressed JSON docume
 | `v1/label/<mbid>` | Record label profile, redirects, and paginated release catalog (`limit`, `offset`, `type`, `sort`) |
 | `v1/genre/<slug>` | Top 200 artists in the genre by tag fit and listeners |
 | `v1/genres` | Genre index |
+| `v1/playlists` | Genres, related genres and the current editorial playlist directory, including each edition's artwork and version |
+| `v1/playlists/<id>/<slot>` | Ordered 30-track edition with recording, artist and release group IDs. The slot is the first character of the directory version. Check the returned version before use. |
+| `v1/playlist-artists/<prefix>` | Playlist IDs and versions for each featured artist, grouped by the first two hex digits of their MBID |
+| `v1/playlist-pools/<slug>` | Ranked artists with up to eight canonical tracks each, including recording and release group IDs, artwork and first release year |
 | `v1/fresh-releases` | Albums, EPs and singles first released in the last 90 days or the next 90, newest first |
 | `v1/pool-stats` | Listener-weighted ListenBrainz pool baselines: artist popularity buckets & percentiles, genre shares, and release-decade shares |
 | `v1/search?q=` | Unified search across artists, albums, tracks, and labels |
 | `v1/search/artist`, `/album`, `/track`, `/label` | Per-kind FTS5 search (track and album search accept `artist=` to filter) |
+| `v1/shows?artist=`, `v1/shows?lat=&lon=` | Tour dates by artist MBID or regional candidates by whole-degree coordinates. Clients filter by distance locally. |
 | `v1/ids?keys=` | Up to 100 keys per request: `isrc:<code>` returns the recording, its best-known album, and its artist; `deezer-album:<id>` returns the album and artist; `deezer-artist:<id>` returns the artist |
 | `_meta/status.json` | Latest pipeline run status, MusicBrainz watermark, and catalog counts (`no-store`) |
 
@@ -35,10 +40,12 @@ Merged MBIDs resolve via alias/redirect tables so old IDs keep working. Non-Lati
 
 1. **Mirror.** A MusicBrainz database-only mirror from [musicbrainz-docker](https://github.com/metabrainz/musicbrainz-docker), replicated daily.
 2. **Export.** `aurral_data/export.py` reads artists, release groups, and labels from the mirror as JSON lines (`all`, `since <ISO time>`, or IDs on stdin). Incremental exports also compare album classifications and label memberships with the mirror to catch corrections and removed links that timestamps alone can miss.
-3. **ListenBrainz.** `listenbrainz/reduce_artists.py` and `reduce_tracks.py` reduce one full dump, then each daily incremental, to per-user artist, recording, and release counts.
+3. **ListenBrainz.** `listenbrainz/reduce_artists.py` and `reduce_tracks.py` reduce one full dump, then each daily incremental, to per-user artist, recording, and release counts. The builder also keeps 28 days of local recording activity for the weekly listener comparison. Listener identifiers never go to the origin.
 4. **Similar artists.** `similarity/mb_features.sql` exports MusicBrainz relationships, `top_users.py` keeps each user's top 1,000 artists, and `similarity/build.py` scores candidates with the LightGBM model in `similarity/model` and writes `similar.parquet`.
 5. **Build & publish.** `aurral_data/build.py` maintains a DuckDB store (`build.duckdb`), ingests exports, enriches artist photos/covers (`wikidata_images.py`, `catalog_artwork.py`), and streams changed documents as gzipped SQLite deltas to the origin (`origin/apply.ts`).
 6. **Search, labels, and IDs.** `search_sync.py seed` builds the initial SQLite indexes (`artists.sqlite`, `albums.sqlite`, `tracks.sqlite`, `labels.sqlite`) from the queries in `search_index.py` and records a digest of every row, `search_sync.py sync` compares the day's digests with those in DuckDB and pushes only the changed rows to the origin, and `ids.py` syncs the ISRC/Deezer lookup table inside `tracks.sqlite`.
+
+The genre step publishes editions before publishing their directory. Three rotating slots let readers finish a previous edition while bounding origin storage. Weekly playlists turn over on Friday UTC, current hits daily and seasonal selections monthly. Past year-end editions stay in the archive. Publication state lives in the existing `published.db` backup. The Now and Rising charts wait for two full, consecutive weeks of activity and stop publishing if the data goes stale. Release playlists use first release dates and work without that history.
 
 `deploy/daily.sh` runs at 05:00 UTC via `aurral-data-daily.timer` (after MusicBrainz replication). `deploy/update.sh` fast-forwards the checkout to `origin/main` first, then `daily.sh` reduces new ListenBrainz incrementals, exports what changed since the last replication watermark, rebuilds, pushes deltas to the origin, backs up state files, and updates `_meta/status.json`. The first run each month refreshes popularity, and the first run each quarter also rebuilds similar artists (`deploy/monthly.sh`).
 
@@ -119,6 +126,8 @@ Run `sh $REPO/deploy/seed_origin.sh` to build the initial SQLite databases in `$
 
 ### 5. Enable daily sync
 
+Optionally set `TICKETMASTER_API_KEY` in the build host's protected `$DATA_DIR/.origin` file to refresh shows from the Ticketmaster Discovery Feed daily. Only the builder needs the key. The origin keeps the last successful snapshot for up to three days if a refresh fails.
+
 ```sh
 cp $REPO/deploy/aurral-data-daily.* /etc/systemd/system/
 systemctl enable --now aurral-data-daily.timer
@@ -139,5 +148,7 @@ In Aurral, open Settings, search for **Metadata**, and enter your hostname in **
 ## Credits
 
 The MusicBrainz SQL comes from the Lidarr metadata server by way of [blampe/hearring-aid](https://github.com/blampe/hearring-aid) and [statichum/brainzmash-hearring-aid](https://github.com/statichum/brainzmash-hearring-aid). The data comes from [MusicBrainz](https://musicbrainz.org) and [ListenBrainz](https://listenbrainz.org) under their licenses. If AurralBrainz is useful to you, consider [supporting MetaBrainz](https://metabrainz.org/donate).
+
+Optional concert listings come from the Ticketmaster Discovery Feed. Each listing links to the original event page.
 
 GPL-3.0, like the code it grew from.

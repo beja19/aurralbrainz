@@ -110,3 +110,8 @@ STEP="backup"
 echo "$watermark" > state/watermark.next
 mv state/watermark.next state/watermark
 rm -f state/stats-publish-pending
+
+if [ -n "${TICKETMASTER_API_KEY:-}" ]; then
+  STEP="shows"
+  "$PY" "$REPO/aurral_data/shows.py" || echo "Keeping the previous concert snapshot" >&2
+fi

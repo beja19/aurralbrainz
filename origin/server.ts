@@ -931,6 +931,9 @@ function lookupIds(db: DatabaseSync, keys: string[]) {
 
 function cacheControlForDoc(key: string): string {
   if (key === "_meta/status.json") return "no-store";
+  if (key === "v1/playlists" || key.startsWith("v1/playlist-artists/")) {
+    return "public, max-age=3600, stale-while-revalidate=3600";
+  }
   if (key === "v1/fresh-releases") return FRESH_CACHE_CONTROL;
   if (key === "v1/pool-stats") return POOL_STATS_CACHE_CONTROL;
   return DOC_CACHE_CONTROL;
@@ -1045,6 +1048,25 @@ export interface HandlerOptions {
   rateLimitPerMin?: number;
 }
 
+function showQuery(params: URLSearchParams) {
+  const artist = params.get("artist");
+  if (artist !== null) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(artist)) return null;
+    return { sql: "JOIN show_artists USING (id) WHERE artist = ?", args: [artist.toLowerCase()] };
+  }
+  const lat = Number(params.get("lat")?.trim() || NaN);
+  const lon = Number(params.get("lon")?.trim() || NaN);
+  if (!Number.isInteger(lat) || Math.abs(lat) > 90 || !Number.isInteger(lon) || Math.abs(lon) > 180) return null;
+  // A 250 mile search around any point rounded to this whole degree fits inside 300 miles.
+  const degrees = 300 / 69;
+  const poleward = Math.min(90, Math.abs(lat) + degrees);
+  const width = Math.min(180, degrees / Math.cos(poleward * Math.PI / 180));
+  return {
+    sql: "WHERE lat BETWEEN ? AND ? AND (abs(lon - ?) <= ? OR abs(lon - ?) >= ?)",
+    args: [lat - degrees, lat + degrees, lon, width, lon, 360 - width],
+  };
+}
+
 export function createHandler(getStores: () => Stores, options: HandlerOptions = {}) {
   const limiter = new RateLimiter(options.rateLimitPerMin ?? 60);
 
@@ -1088,6 +1110,27 @@ export function createHandler(getStores: () => Stores, options: HandlerOptions =
       } catch (error) {
         sendJson(req, res, 503, { ok: false, error: error instanceof Error ? error.message : String(error) }, "no-store");
       }
+      return;
+    }
+
+    if (path === "/v1/shows") {
+      const query = showQuery(url.searchParams);
+      if (!query) {
+        sendJson(req, res, 400, { error: "Provide an artist MBID or whole-degree latitude and longitude" }, "no-store");
+        return;
+      }
+      if (!limiter.allow(`shows:${clientIp(req)}`)) {
+        sendJson(req, res, 429, { error: "Too many requests" }, "no-store", { "Retry-After": "60" });
+        return;
+      }
+      if (!stores.docs.prepare("SELECT 1 FROM sqlite_master WHERE name = 'shows'").get()) {
+        sendJson(req, res, 200, { shows: [] }, "no-store");
+        return;
+      }
+      const rows = stores.docs.prepare(
+        `SELECT body FROM shows ${query.sql} AND updated >= unixepoch('now', '-3 days')`,
+      ).all(...query.args);
+      sendBuffer(req, res, 200, Buffer.from(`{"shows":[${rows.map((row) => row.body).join(",")}]}`), "public, max-age=3600");
       return;
     }
 
